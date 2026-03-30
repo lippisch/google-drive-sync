@@ -4,5 +4,26 @@
 			"path": "."
 		}
 	],
-	"settings": {}
+	"settings": {
+		"workbench.colorCustomizations": {
+			"activityBar.activeBackground": "#e4ce98",
+			"activityBar.background": "#e4ce98",
+			"activityBar.foreground": "#15202b",
+			"activityBar.inactiveForeground": "#15202b99",
+			"activityBarBadge.background": "#289877",
+			"activityBarBadge.foreground": "#e7e7e7",
+			"commandCenter.border": "#15202b99",
+			"sash.hoverBorder": "#e4ce98",
+			"statusBar.background": "#d9bb70",
+			"statusBar.foreground": "#15202b",
+			"statusBarItem.hoverBackground": "#cea848",
+			"statusBarItem.remoteBackground": "#d9bb70",
+			"statusBarItem.remoteForeground": "#15202b",
+			"titleBar.activeBackground": "#d9bb70",
+			"titleBar.activeForeground": "#15202b",
+			"titleBar.inactiveBackground": "#d9bb7099",
+			"titleBar.inactiveForeground": "#15202b99"
+		},
+		"peacock.color": "#d9bb70"
+	}
 }

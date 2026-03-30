@@ -7,6 +7,7 @@ from typing import Dict, Any, Set
 
 from gdrive_sync.drive_client import DriveClient
 from gdrive_sync.metadata import Metadata
+from gdrive_sync.utils import sanitize_filename
 
 
 class SyncError(Exception):
@@ -42,7 +43,7 @@ class SyncManager:
         try:
             files = self.drive_client.list_files(folder_id)
             for file in files:
-                file_name = file["name"]
+                file_name = sanitize_filename(file["name"])
                 file_id = file["id"]
                 mime_type = file["mimeType"]
                 modified_time = file["modifiedTime"]
@@ -103,7 +104,7 @@ class SyncManager:
 
     def _move_file(self, file: Dict[str, Any], new_path: Path) -> None:
         file_id = file["id"]
-        file_name = file["name"]
+        file_name = sanitize_filename(file["name"])
         modified_time = file["modifiedTime"]
         file_meta = self.metadata.get_file(file_id)
         if not file_meta:
@@ -194,7 +195,7 @@ class SyncManager:
         else:
             print(f"     Found {len(sheets)} sheets, exporting individually...")
             for sheet in sheets:
-                sheet_title = sheet["title"]
+                sheet_title = sanitize_filename(sheet["title"])
                 sheet_id = sheet["sheetId"]
                 try:
                     content = self.drive_client.export_sheet_tab(file_id, sheet_id)

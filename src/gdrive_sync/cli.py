@@ -22,6 +22,7 @@ from gdrive_sync.metadata import Metadata, MetadataError
 from gdrive_sync.status import collect_status
 from gdrive_sync.sync_manager import SyncError, SyncManager
 from gdrive_sync.uploader import UploadError, Uploader
+from gdrive_sync.utils import sanitize_filename
 
 app = typer.Typer(help="Google Drive interactive sync CLI")
 console = Console()
@@ -104,7 +105,7 @@ def _write_file_with_prompt(path: Path, content: bytes) -> bool:
 def _run_pull_file(output_dir: Path, drive_client: DriveClient) -> None:
     file = pick_file(drive_client)
     mime = file["mimeType"]
-    name = file["name"]
+    name = sanitize_filename(file["name"])
 
     if drive_client.is_google_doc(mime):
         content = drive_client.export_google_doc(file["id"])
@@ -121,7 +122,8 @@ def _run_pull_file(output_dir: Path, drive_client: DriveClient) -> None:
         else:
             for sheet in sheets:
                 content = drive_client.export_sheet_tab(file["id"], sheet["sheetId"])
-                target = output_dir / f"{name}-{sheet['title']}.csv"
+                sheet_title = sanitize_filename(sheet['title'])
+                target = output_dir / f"{name}-{sheet_title}.csv"
                 if not _write_file_with_prompt(target, content):
                     return
         return
