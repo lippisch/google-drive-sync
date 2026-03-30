@@ -28,6 +28,16 @@ source .venv/bin/activate
 uv pip install -e .
 ```
 
+## Update
+
+```bash
+# Check current installation
+uv tool list
+
+# Reinstall with the latest code
+uv tool install --force .
+```
+
 ## First-time setup (credentials)
 1) In Google Cloud Console create OAuth client (Desktop) and download the JSON.  
 2) Run:
