@@ -36,6 +36,8 @@ class Metadata:
     def _upgrade_if_needed(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Ensure metadata matches v3 schema."""
         if data.get("version") == DEFAULT_VERSION:
+            # Older v3 metadata may predate shared-drive support.
+            data.setdefault("drive_id", None)
             return data
 
         upgraded = self._create_empty()
@@ -46,6 +48,7 @@ class Metadata:
             upgraded["drive_folder_id"] = data.get("drive_folder_id")
             upgraded["drive_folder_name"] = data.get("drive_folder_name")
             upgraded["drive_folder_path"] = data.get("drive_folder_path")
+            upgraded["drive_id"] = data.get("drive_id")
         return upgraded
 
     def _create_empty(self) -> Dict[str, Any]:
@@ -54,14 +57,17 @@ class Metadata:
             "drive_folder_id": None,
             "drive_folder_name": None,
             "drive_folder_path": None,
+            "drive_id": None,
             "last_sync": None,
             "files": {},
         }
 
-    def set_drive_folder(self, folder_id: str, name: str, path: str) -> None:
+    def set_drive_folder(self, folder_id: str, name: str, path: str,
+                         drive_id: Optional[str] = None) -> None:
         self.data["drive_folder_id"] = folder_id
         self.data["drive_folder_name"] = name
         self.data["drive_folder_path"] = path
+        self.data["drive_id"] = drive_id
 
     def save(self) -> None:
         try:
@@ -73,12 +79,15 @@ class Metadata:
             raise MetadataError(f"Failed to save metadata: {exc}")
 
     def add_file(self, file_id: str, path: str, modified_time: str, file_type: str,
-                 size: Optional[int] = None) -> None:
+                 size: Optional[int] = None, title: Optional[str] = None,
+                 description: Optional[str] = None) -> None:
         self.data["files"][file_id] = {
             "path": path,
             "modified_time": modified_time,
             "type": file_type,
             "size": size,
+            "title": title,
+            "description": description,
             "last_synced": datetime.utcnow().isoformat(),
         }
 
@@ -116,6 +125,13 @@ class Metadata:
 
     def drive_folder_id(self) -> Optional[str]:
         return self.data.get("drive_folder_id")
+
+    def drive_id(self) -> Optional[str]:
+        """ID of the shared drive the synced folder lives in (None for My Drive)."""
+        return self.data.get("drive_id")
+
+    def drive_folder_name(self) -> Optional[str]:
+        return self.data.get("drive_folder_name")
 
     def drive_folder_display(self) -> str:
         path = self.data.get("drive_folder_path")

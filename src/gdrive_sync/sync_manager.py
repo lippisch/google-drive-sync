@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Set
 
+from gdrive_sync.comments import format_comments
 from gdrive_sync.drive_client import DriveClient
+from gdrive_sync.images import clear_doc_images, doc_image_paths, externalize_images
 from gdrive_sync.metadata import Metadata
+from gdrive_sync.okf import build_index, format_frontmatter
 from gdrive_sync.utils import sanitize_filename
 
 
@@ -14,13 +18,22 @@ class SyncError(Exception):
     """Raised when sync operations fail."""
 
 
+def _now_iso() -> str:
+    return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class SyncManager:
     """Manages incremental synchronization between Drive and local directory."""
 
-    def __init__(self, drive_client: DriveClient, target_dir: Path, metadata: Metadata):
+    def __init__(self, drive_client: DriveClient, target_dir: Path, metadata: Metadata,
+                 force: bool = False):
         self.drive_client = drive_client
         self.target_dir = target_dir
         self.metadata = metadata
+        self.drive_id = metadata.drive_id()
+        # When force is set, re-download every file regardless of its modified time
+        # (e.g. to pick up comments, which don't bump the document's modified time).
+        self.force = force
         self.deleted_dir = target_dir / "deleted-remotely"
         self.stats = {
             "new": 0,
@@ -41,7 +54,7 @@ class SyncManager:
 
         print(f"\n📁 Syncing folder: {current_path.relative_to(self.target_dir) if current_path != self.target_dir else '.'}")
         try:
-            files = self.drive_client.list_files(folder_id)
+            files = self.drive_client.list_files(folder_id, drive_id=self.drive_id)
             for file in files:
                 file_name = sanitize_filename(file["name"])
                 file_id = file["id"]
@@ -55,7 +68,7 @@ class SyncManager:
                     self.stats["folders"] += 1
                     self.sync_folder(file_id, subfolder_path, drive_file_ids)
                 elif self.drive_client.is_supported_file(mime_type):
-                    needs_sync = self.metadata.is_file_changed(file_id, modified_time)
+                    needs_sync = self.force or self.metadata.is_file_changed(file_id, modified_time)
                     has_moved = self._check_if_file_moved(file_id, file_name, current_path)
 
                     if needs_sync:
@@ -86,6 +99,15 @@ class SyncManager:
             except Exception as exc:
                 print(f"  ✗ Error moving deleted file: {exc}")
                 self.stats["errors"] += 1
+
+    def write_index(self) -> None:
+        """Write the OKF bundle-root index.md enumerating all tracked files."""
+        content = build_index(
+            self.metadata.get_all_files(),
+            bundle_title=self.metadata.drive_folder_display(),
+            generated=_now_iso(),
+        )
+        (self.target_dir / "index.md").write_text(content, encoding="utf-8")
 
     def _check_if_file_moved(self, file_id: str, file_name: str, current_path: Path) -> bool:
         file_meta = self.metadata.get_file(file_id)
@@ -140,7 +162,17 @@ class SyncManager:
                         shutil.move(str(related_file), str(new_related))
                         print(f"     Also moved: {related_file.name} → {new_related.name}")
 
-                self.metadata.add_file(file_id, new_rel_path, modified_time, file_type)
+                if file_type == "doc":
+                    old_dir = old_full_path.parent
+                    old_base = old_full_path.stem
+                    for image_file in doc_image_paths(old_dir, old_base):
+                        image_suffix = image_file.name[len(old_base):]
+                        new_image = new_full_path.parent / f"{new_full_path.stem}{image_suffix}"
+                        shutil.move(str(image_file), str(new_image))
+                        print(f"     Also moved: {image_file.name} → {new_image.name}")
+
+                self.metadata.add_file(file_id, new_rel_path, modified_time, file_type,
+                                       title=file.get("name"), description=file.get("description"))
                 self.stats["moved"] += 1
             else:
                 print(f"  ⚠️  File moved but not found locally, re-syncing: {file_name}")
@@ -158,7 +190,7 @@ class SyncManager:
 
         try:
             if self.drive_client.is_google_doc(mime_type):
-                self._sync_google_doc(file_id, file_name, current_path)
+                self._sync_google_doc(file, current_path)
                 rel_path = str((current_path / f"{file_name}.md").relative_to(self.target_dir))
                 file_type = "doc"
             elif self.drive_client.is_google_sheet(mime_type):
@@ -168,7 +200,8 @@ class SyncManager:
             else:
                 return
 
-            self.metadata.add_file(file_id, rel_path, modified_time, file_type)
+            self.metadata.add_file(file_id, rel_path, modified_time, file_type,
+                                   title=file.get("name"), description=file.get("description"))
             if is_new:
                 self.stats["new"] += 1
             else:
@@ -177,11 +210,23 @@ class SyncManager:
             print(f"  ✗ Error syncing {file_name}: {exc}")
             self.stats["errors"] += 1
 
-    def _sync_google_doc(self, file_id: str, file_name: str, target_path: Path) -> None:
+    def _sync_google_doc(self, file: Dict[str, Any], target_path: Path) -> None:
+        file_id = file["id"]
+        file_name = file["name"]
         print(f"  📄 Syncing Doc: {file_name}")
         content = self.drive_client.export_google_doc(file_id)
+        body = content.decode("utf-8", errors="replace")
+        # Replace any prior export's images, then pull embedded base64 out to files.
+        clear_doc_images(target_path, file_name)
+        body = externalize_images(body, target_path, file_name)
+        # OKF front matter (dates/source) on top, comments appendix at the bottom.
+        markdown = (
+            format_frontmatter(file, "doc", _now_iso())
+            + body
+            + format_comments(self.drive_client.list_comments(file_id))
+        )
         output_file = target_path / f"{file_name}.md"
-        output_file.write_bytes(content)
+        output_file.write_text(markdown, encoding="utf-8")
         print(f"     ✓ Saved: {output_file.name}")
 
     def _sync_google_sheet(self, file_id: str, file_name: str, target_path: Path) -> None:
@@ -214,6 +259,14 @@ class SyncManager:
         target_path = self._get_unique_path(self.deleted_dir / original_path.name)
         shutil.move(str(original_path), str(target_path))
         print(f"  🗑️  Moved to deleted: {original_path.name} → {target_path.name}")
+
+        # A deleted doc takes its externalized images with it.
+        if meta.get("type") == "doc":
+            for image_file in doc_image_paths(original_path.parent, original_path.stem):
+                image_target = self._get_unique_path(self.deleted_dir / image_file.name)
+                shutil.move(str(image_file), str(image_target))
+                print(f"  🗑️  Moved to deleted: {image_file.name} → {image_target.name}")
+
         self.metadata.remove_file(file_id)
         self.stats["deleted"] += 1
 

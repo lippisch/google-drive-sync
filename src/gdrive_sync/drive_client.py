@@ -29,8 +29,52 @@ class DriveClient:
         self.service = service
         self.sheets_service = sheets_service
 
+    def _shared_drive_params(self, drive_id: Optional[str] = None,
+                             default_corpora: Optional[str] = None) -> Dict[str, Any]:
+        """Build the files.list/get/create params needed to reach shared drives.
+
+        Always advertises shared-drive support. When ``drive_id`` is given the query
+        is scoped to that one shared drive (``corpora=drive``); otherwise it falls
+        back to ``default_corpora`` (e.g. "allDrives" for a broad search, or ``None``
+        to leave the default "user" corpus for plain parent-based listings).
+        """
+        params: Dict[str, Any] = {
+            "supportsAllDrives": True,
+            "includeItemsFromAllDrives": True,
+        }
+        if drive_id:
+            params["corpora"] = "drive"
+            params["driveId"] = drive_id
+        elif default_corpora:
+            params["corpora"] = default_corpora
+        return params
+
+    def list_shared_drives(self, page_size: int = 100) -> List[Dict[str, Any]]:
+        """List the shared drives the user is a member of."""
+        try:
+            results: List[Dict[str, Any]] = []
+            page_token = None
+            while True:
+                response = self._execute_with_retry(
+                    lambda: self.service.drives()
+                    .list(
+                        pageSize=page_size,
+                        pageToken=page_token,
+                        fields="nextPageToken, drives(id, name)",
+                    )
+                    .execute()
+                )
+                results.extend(response.get("drives", []))
+                page_token = response.get("nextPageToken")
+                if not page_token:
+                    break
+            return results
+        except HttpError as exc:
+            raise DriveClientError(f"Failed to list shared drives: {exc}")
+
     # ---------- listing & search ----------
-    def list_files(self, folder_id: str, page_size: int = 100) -> List[Dict[str, Any]]:
+    def list_files(self, folder_id: str, page_size: int = 100,
+                   drive_id: Optional[str] = None) -> List[Dict[str, Any]]:
         try:
             results: List[Dict[str, Any]] = []
             page_token = None
@@ -41,7 +85,8 @@ class DriveClient:
                         q=f"'{folder_id}' in parents and trashed=false",
                         pageSize=page_size,
                         pageToken=page_token,
-                        fields="nextPageToken, files(id, name, mimeType, modifiedTime, size, parents)",
+                        fields="nextPageToken, files(id, name, mimeType, modifiedTime, createdTime, description, size, parents)",
+                        **self._shared_drive_params(drive_id),
                     )
                     .execute()
                 )
@@ -53,20 +98,60 @@ class DriveClient:
         except HttpError as exc:
             raise DriveClientError(f"Failed to list files in folder {folder_id}: {exc}")
 
-    def search_folders(self, query: str, page_size: int = 10) -> List[Dict[str, Any]]:
+    def list_comments(self, file_id: str) -> List[Dict[str, Any]]:
+        """Return a file's comments (with replies), newest Drive ordering preserved.
+
+        Comments are a separate Drive resource, not part of the content export.
+        Reading them needs only the drive.readonly scope. Returns an empty list if
+        comments can't be fetched (e.g. unsupported on the resource), so a failure
+        here never breaks the sync.
+        """
+        fields = (
+            "nextPageToken, comments(id,content,resolved,createdTime,"
+            "author(displayName),quotedFileContent(value),"
+            "replies(content,createdTime,action,author(displayName)))"
+        )
+        try:
+            results: List[Dict[str, Any]] = []
+            page_token = None
+            while True:
+                response = self._execute_with_retry(
+                    lambda: self.service.comments()
+                    .list(
+                        fileId=file_id,
+                        fields=fields,
+                        pageSize=100,
+                        pageToken=page_token,
+                        includeDeleted=False,
+                    )
+                    .execute()
+                )
+                results.extend(response.get("comments", []))
+                page_token = response.get("nextPageToken")
+                if not page_token:
+                    break
+            return results
+        except HttpError as exc:
+            print(f"     Warning: Could not fetch comments: {exc}")
+            return []
+
+    def search_folders(self, query: str, page_size: int = 10,
+                       drive_id: Optional[str] = None) -> List[Dict[str, Any]]:
         try:
             safe_query = query.replace("'", "\\'")
             response = self.service.files().list(
                 q=f"mimeType='{self.MIME_TYPES['folder']}' and name contains '{safe_query}' and trashed=false",
                 spaces="drive",
                 pageSize=page_size,
-                fields="files(id, name, parents)",
+                fields="files(id, name, parents, driveId)",
+                **self._shared_drive_params(drive_id, default_corpora="allDrives"),
             ).execute()
             return response.get("files", [])
         except HttpError as exc:
             raise DriveClientError(f"Failed to search folders: {exc}")
 
-    def search_documents_and_sheets(self, query: str, page_size: int = 20) -> List[Dict[str, Any]]:
+    def search_documents_and_sheets(self, query: str, page_size: int = 20,
+                                    drive_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Search for Google Docs and Sheets by name substring."""
         try:
             safe_query = query.replace("'", "\\'")
@@ -77,18 +162,21 @@ class DriveClient:
                 q=f"{mime_filter} and name contains '{safe_query}' and trashed=false",
                 spaces="drive",
                 pageSize=page_size,
-                fields="files(id, name, mimeType, parents, modifiedTime)",
+                fields="files(id, name, mimeType, parents, modifiedTime, createdTime, description, driveId)",
+                **self._shared_drive_params(drive_id, default_corpora="allDrives"),
             ).execute()
             return response.get("files", [])
         except HttpError as exc:
             raise DriveClientError(f"Failed to search files: {exc}")
 
-    def list_subfolders(self, folder_id: str) -> List[Dict[str, Any]]:
+    def list_subfolders(self, folder_id: str,
+                        drive_id: Optional[str] = None) -> List[Dict[str, Any]]:
         try:
             response = self.service.files().list(
                 q=f"'{folder_id}' in parents and mimeType='{self.MIME_TYPES['folder']}' and trashed=false",
-                fields="files(id, name, parents)",
+                fields="files(id, name, parents, driveId)",
                 pageSize=200,
+                **self._shared_drive_params(drive_id),
             ).execute()
             return response.get("files", [])
         except HttpError as exc:
@@ -98,6 +186,8 @@ class DriveClient:
         """Return a human-readable path, memoizing parent lookups to cut API calls.
 
         If the path depth exceeds `ellipsis_threshold`, compress the middle as "(...)".
+        Walks up through shared-drive parents too; the top of a shared drive resolves
+        to the drive's own name (it reports no further parents).
         """
         cache = cache if cache is not None else {}
         parts: List[str] = []
@@ -107,7 +197,11 @@ class DriveClient:
             if current in cache:
                 meta = cache[current]
             else:
-                meta = self.service.files().get(fileId=current, fields="id, name, parents").execute()
+                meta = self.service.files().get(
+                    fileId=current,
+                    fields="id, name, parents",
+                    supportsAllDrives=True,
+                ).execute()
                 cache[current] = meta
 
             parts.append(meta.get("name", ""))
@@ -188,7 +282,7 @@ class DriveClient:
 
     def download_file(self, file_id: str) -> bytes:
         try:
-            request = self.service.files().get_media(fileId=file_id)
+            request = self.service.files().get_media(fileId=file_id, supportsAllDrives=True)
             content = io.BytesIO()
             downloader = MediaIoBaseDownload(content, request)
             done = False
@@ -209,7 +303,8 @@ class DriveClient:
         try:
             file = (
                 self.service.files()
-                .create(body=body, media_body=media, fields="id, name, modifiedTime")
+                .create(body=body, media_body=media, fields="id, name, modifiedTime",
+                        supportsAllDrives=True)
                 .execute()
             )
             return file
@@ -223,19 +318,24 @@ class DriveClient:
             "parents": [parent_id],
         }
         try:
-            return self.service.files().create(body=body, fields="id, name, parents").execute()
+            return self.service.files().create(
+                body=body, fields="id, name, parents", supportsAllDrives=True
+            ).execute()
         except HttpError as exc:
             raise DriveClientError(f"Failed to create folder '{name}': {exc}")
 
-    def find_child_folder(self, parent_id: str, name: str) -> Optional[Dict[str, Any]]:
+    def find_child_folder(self, parent_id: str, name: str,
+                          drive_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         try:
+            safe_name = name.replace("'", "\\'")
             response = self.service.files().list(
                 q=(
                     f"'{parent_id}' in parents and "
-                    f"mimeType='{self.MIME_TYPES['folder']}' and name='{name}' and trashed=false"
+                    f"mimeType='{self.MIME_TYPES['folder']}' and name='{safe_name}' and trashed=false"
                 ),
                 fields="files(id, name, parents)",
                 pageSize=1,
+                **self._shared_drive_params(drive_id),
             ).execute()
             files = response.get("files", [])
             return files[0] if files else None

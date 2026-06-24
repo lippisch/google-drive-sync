@@ -9,9 +9,11 @@ import typer
 from rich.console import Console
 
 from gdrive_sync.auth import AuthenticationError, get_drive_service, get_sheets_service
+from gdrive_sync.comments import format_comments
 from gdrive_sync.drive_client import DriveClient, DriveClientError
 from gdrive_sync.folder_picker import pick_folder, pick_file
 from gdrive_sync.global_config import GlobalConfig, GlobalConfigError
+from gdrive_sync.images import externalize_images
 from gdrive_sync.interactive import (
     prompt_main_menu,
     prompt_uninitialized,
@@ -19,6 +21,7 @@ from gdrive_sync.interactive import (
 )
 from gdrive_sync.local_config import LocalConfig, find_local_root
 from gdrive_sync.metadata import Metadata, MetadataError
+from gdrive_sync.okf import format_frontmatter
 from gdrive_sync.status import collect_status
 from gdrive_sync.sync_manager import SyncError, SyncManager
 from gdrive_sync.uploader import UploadError, Uploader
@@ -36,14 +39,15 @@ def _build_drive_client(global_config: GlobalConfig) -> DriveClient:
 
 def _perform_init(root: Path, drive_client: DriveClient, metadata: Metadata, folder_id: Optional[str] = None) -> None:
     if folder_id:
-        folder_id, folder_name, folder_path = _resolve_folder_info(drive_client, folder_id)
+        folder_id, folder_name, folder_path, drive_id = _resolve_folder_info(drive_client, folder_id)
     else:
-        folder_id, folder_name, folder_path = pick_folder(drive_client)
-    metadata.set_drive_folder(folder_id, folder_name, folder_path)
+        folder_id, folder_name, folder_path, drive_id = pick_folder(drive_client)
+    metadata.set_drive_folder(folder_id, folder_name, folder_path, drive_id)
     sync_manager = SyncManager(drive_client, root, metadata)
     drive_ids = set()
     sync_manager.sync_folder(folder_id, drive_file_ids=drive_ids)
     sync_manager.handle_deletions(drive_ids)
+    sync_manager.write_index()
     metadata.save()
     sync_manager.print_summary()
     console.print("\nFolder initialized and files downloaded.")
@@ -59,17 +63,20 @@ def _ensure_local_config() -> LocalConfig:
 
 
 def _resolve_folder_info(drive_client: DriveClient, folder_id: str):
-    meta = drive_client.service.files().get(fileId=folder_id, fields="id,name").execute()
+    meta = drive_client.service.files().get(
+        fileId=folder_id, fields="id,name,driveId", supportsAllDrives=True
+    ).execute()
     path = drive_client.get_folder_path(folder_id)
-    return meta["id"], meta["name"], path
+    return meta["id"], meta["name"], path, meta.get("driveId")
 
 
-def _run_pull(local: LocalConfig, drive_client: DriveClient) -> None:
+def _run_pull(local: LocalConfig, drive_client: DriveClient, force: bool = False) -> None:
     metadata = local.load_metadata()
-    sync_manager = SyncManager(drive_client, local.root, metadata)
+    sync_manager = SyncManager(drive_client, local.root, metadata, force=force)
     drive_ids = set()
     sync_manager.sync_folder(metadata.drive_folder_id(), drive_file_ids=drive_ids)
     sync_manager.handle_deletions(drive_ids)
+    sync_manager.write_index()
     metadata.save()
     sync_manager.print_summary()
 
@@ -84,8 +91,8 @@ def _run_push(local: LocalConfig, drive_client: DriveClient) -> None:
         console.print("No new markdown files to upload.")
 
 
-def _run_sync(local: LocalConfig, drive_client: DriveClient) -> None:
-    _run_pull(local, drive_client)
+def _run_sync(local: LocalConfig, drive_client: DriveClient, force: bool = False) -> None:
+    _run_pull(local, drive_client, force=force)
     _run_push(local, drive_client)
 
 
@@ -109,8 +116,17 @@ def _run_pull_file(output_dir: Path, drive_client: DriveClient) -> None:
 
     if drive_client.is_google_doc(mime):
         content = drive_client.export_google_doc(file["id"])
+        # Pull embedded base64 images out to <name>.image-N.<ext> next to the .md,
+        # then wrap with OKF front matter (top) and a comments appendix (bottom).
+        body = externalize_images(content.decode("utf-8", errors="replace"), output_dir, name)
+        exported = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        markdown = (
+            format_frontmatter(file, "doc", exported)
+            + body
+            + format_comments(drive_client.list_comments(file["id"]))
+        )
         target = output_dir / f"{name}.md"
-        _write_file_with_prompt(target, content)
+        _write_file_with_prompt(target, markdown.encode("utf-8"))
         return
 
     if drive_client.is_google_sheet(mime):
@@ -137,6 +153,7 @@ def entrypoint(
     pull: bool = typer.Option(False, "--pull", help="Download changes only"),
     push: bool = typer.Option(False, "--push", help="Upload local .md files only"),
     sync: bool = typer.Option(False, "--sync", help="Pull then push"),
+    force: bool = typer.Option(False, "--force", help="With --pull/--sync, re-download every file (ignore the modified-time check; picks up comment-only changes)"),
     pull_file: bool = typer.Option(False, "--pull-file", help="One-off download of a single Drive Doc/Sheet"),
 ) -> None:
     if ctx.invoked_subcommand:
@@ -157,15 +174,17 @@ def entrypoint(
             raise typer.Exit(code=1)
         return
 
-    if pull or push or sync:
+    if pull or push or sync or force:
         local = _ensure_local_config()
         try:
             if sync:
-                _run_sync(local, drive_client)
+                _run_sync(local, drive_client, force=force)
             elif pull:
-                _run_pull(local, drive_client)
+                _run_pull(local, drive_client, force=force)
             elif push:
                 _run_push(local, drive_client)
+            else:  # --force on its own implies a forced pull
+                _run_pull(local, drive_client, force=force)
         except (SyncError, UploadError, MetadataError, DriveClientError) as exc:
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(code=1)

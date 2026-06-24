@@ -3,13 +3,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Dict, Set
+from typing import List, Dict, Optional, Set
 
 from rich.console import Console
 from rich.table import Table
 
 from gdrive_sync.drive_client import DriveClient
 from gdrive_sync.metadata import Metadata
+from gdrive_sync.okf import RESERVED_FILENAMES
+
+# Directories that hold generated/derived content, excluded from untracked scans.
+_SKIP_DIRS = {".gdrive-sync", "deleted-remotely"}
 
 
 @dataclass
@@ -42,7 +46,7 @@ def collect_status(drive_client: DriveClient, metadata: Metadata, root: Path) ->
     if not folder_id:
         raise ValueError("Metadata missing drive_folder_id; re-run init.")
 
-    remote_files = _collect_drive_files(drive_client, folder_id)
+    remote_files = _collect_drive_files(drive_client, folder_id, drive_id=metadata.drive_id())
     current_ids: Set[str] = {f["id"] for f in remote_files}
     remote_new = [f for f in remote_files if metadata.get_file(f["id"]) is None]
     remote_modified = [
@@ -71,14 +75,15 @@ def collect_status(drive_client: DriveClient, metadata: Metadata, root: Path) ->
     )
 
 
-def _collect_drive_files(drive_client: DriveClient, folder_id: str, base_path: str = "") -> List[Dict]:
+def _collect_drive_files(drive_client: DriveClient, folder_id: str, base_path: str = "",
+                         drive_id: Optional[str] = None) -> List[Dict]:
     entries: List[Dict] = []
-    for file in drive_client.list_files(folder_id):
+    for file in drive_client.list_files(folder_id, drive_id=drive_id):
         mime = file["mimeType"]
         name = file["name"]
         if drive_client.is_folder(mime):
             entries.extend(
-                _collect_drive_files(drive_client, file["id"], base_path + f"{name}/")
+                _collect_drive_files(drive_client, file["id"], base_path + f"{name}/", drive_id)
             )
         elif drive_client.is_supported_file(mime):
             ext = ".md" if drive_client.is_google_doc(mime) else ".csv"
@@ -95,6 +100,8 @@ def _collect_drive_files(drive_client: DriveClient, folder_id: str, base_path: s
 
 def _iter_markdown_files(root: Path):
     for path in root.rglob("*.md"):
-        if ".gdrive-sync" in path.parts:
+        if set(path.relative_to(root).parts) & _SKIP_DIRS:
+            continue
+        if path.name in RESERVED_FILENAMES:
             continue
         yield path
