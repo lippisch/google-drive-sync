@@ -2,26 +2,24 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 from datetime import datetime
 
 import typer
 from rich.console import Console
 
 from gdrive_sync.auth import AuthenticationError, get_drive_service, get_sheets_service
-from gdrive_sync.comments import format_comments
 from gdrive_sync.drive_client import DriveClient, DriveClientError
 from gdrive_sync.folder_picker import pick_folder, pick_file
 from gdrive_sync.global_config import GlobalConfig, GlobalConfigError
-from gdrive_sync.images import externalize_images
 from gdrive_sync.interactive import (
     prompt_main_menu,
     prompt_uninitialized,
     prompt_overwrite_action,
+    prompt_sync_options,
 )
 from gdrive_sync.local_config import LocalConfig, find_local_root
 from gdrive_sync.metadata import Metadata, MetadataError
-from gdrive_sync.okf import format_frontmatter
 from gdrive_sync.status import collect_status
 from gdrive_sync.sync_manager import SyncError, SyncManager
 from gdrive_sync.uploader import UploadError, Uploader
@@ -30,6 +28,15 @@ from gdrive_sync.utils import sanitize_filename
 app = typer.Typer(help="Google Drive interactive sync CLI")
 console = Console()
 
+# Defaults for a freshly initialized folder: plain export, every enhancement
+# opt-in. (Folders synced before this feature keep their old all-on behavior —
+# see metadata.sync_options.)
+INIT_DEFAULT_OPTIONS: Dict[str, bool] = {
+    "externalize_images": False,
+    "include_comments": False,
+    "okf_metadata": False,
+}
+
 
 def _build_drive_client(global_config: GlobalConfig) -> DriveClient:
     drive_service = get_drive_service(global_config)
@@ -37,12 +44,16 @@ def _build_drive_client(global_config: GlobalConfig) -> DriveClient:
     return DriveClient(drive_service, sheets_service)
 
 
-def _perform_init(root: Path, drive_client: DriveClient, metadata: Metadata, folder_id: Optional[str] = None) -> None:
+def _perform_init(root: Path, drive_client: DriveClient, metadata: Metadata,
+                  folder_id: Optional[str] = None, options: Optional[Dict[str, bool]] = None) -> None:
+    if options is None:
+        options = dict(INIT_DEFAULT_OPTIONS)
     if folder_id:
         folder_id, folder_name, folder_path, drive_id = _resolve_folder_info(drive_client, folder_id)
     else:
         folder_id, folder_name, folder_path, drive_id = pick_folder(drive_client)
     metadata.set_drive_folder(folder_id, folder_name, folder_path, drive_id)
+    metadata.set_sync_options(options)
     sync_manager = SyncManager(drive_client, root, metadata)
     drive_ids = set()
     sync_manager.sync_folder(folder_id, drive_file_ids=drive_ids)
@@ -110,23 +121,16 @@ def _write_file_with_prompt(path: Path, content: bytes) -> bool:
 
 
 def _run_pull_file(output_dir: Path, drive_client: DriveClient) -> None:
+    # One-off grab of a single file: a plain export (no per-folder config applies
+    # here). For image externalization / comments / OKF, init a synced folder.
     file = pick_file(drive_client)
     mime = file["mimeType"]
     name = sanitize_filename(file["name"])
 
     if drive_client.is_google_doc(mime):
         content = drive_client.export_google_doc(file["id"])
-        # Pull embedded base64 images out to <name>.image-N.<ext> next to the .md,
-        # then wrap with OKF front matter (top) and a comments appendix (bottom).
-        body = externalize_images(content.decode("utf-8", errors="replace"), output_dir, name)
-        exported = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
-        markdown = (
-            format_frontmatter(file, "doc", exported)
-            + body
-            + format_comments(drive_client.list_comments(file["id"]))
-        )
         target = output_dir / f"{name}.md"
-        _write_file_with_prompt(target, markdown.encode("utf-8"))
+        _write_file_with_prompt(target, content)
         return
 
     if drive_client.is_google_sheet(mime):
@@ -195,8 +199,9 @@ def entrypoint(
     if not local:
         if prompt_uninitialized():
             metadata = Metadata(Path.cwd())
+            options = prompt_sync_options(dict(INIT_DEFAULT_OPTIONS))
             try:
-                _perform_init(Path.cwd(), drive_client, metadata)
+                _perform_init(Path.cwd(), drive_client, metadata, options=options)
             except (DriveClientError, SyncError, MetadataError) as exc:
                 console.print(f"[red]{exc}[/red]")
                 raise typer.Exit(code=1)
@@ -241,6 +246,9 @@ def setup(credentials_file: Optional[Path] = typer.Option(
 @app.command()
 def init(
     folder_id: Optional[str] = typer.Option(None, "--folder-id", help="Google Drive folder id for non-interactive init"),
+    images: Optional[bool] = typer.Option(None, "--images/--no-images", help="Externalize embedded images to files (default: off)"),
+    comments: Optional[bool] = typer.Option(None, "--comments/--no-comments", help="Append document comments (default: off)"),
+    okf: Optional[bool] = typer.Option(None, "--okf/--no-okf", help="Emit OKF front matter + index.md (default: off)"),
     local_root: Optional[Path] = None,
 ) -> None:
     root = (local_root or Path.cwd()).resolve()
@@ -248,8 +256,15 @@ def init(
     drive_client = _build_drive_client(global_config)
     metadata = Metadata(root)
 
+    overrides = {"externalize_images": images, "include_comments": comments, "okf_metadata": okf}
+    base = dict(INIT_DEFAULT_OPTIONS)
+    base.update({key: value for key, value in overrides.items() if value is not None})
+    # Interactive (no folder id given): confirm via the checkbox, pre-seeded with
+    # any flags passed. Non-interactive: use the flags/defaults as-is.
+    options = prompt_sync_options(base) if folder_id is None else base
+
     try:
-        _perform_init(root, drive_client, metadata, folder_id=folder_id)
+        _perform_init(root, drive_client, metadata, folder_id=folder_id, options=options)
     except (DriveClientError, SyncError, MetadataError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1)

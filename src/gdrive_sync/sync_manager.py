@@ -31,6 +31,8 @@ class SyncManager:
         self.target_dir = target_dir
         self.metadata = metadata
         self.drive_id = metadata.drive_id()
+        # Per-folder document treatment (image externalization, comments, OKF).
+        self.options = metadata.sync_options()
         # When force is set, re-download every file regardless of its modified time
         # (e.g. to pick up comments, which don't bump the document's modified time).
         self.force = force
@@ -101,13 +103,22 @@ class SyncManager:
                 self.stats["errors"] += 1
 
     def write_index(self) -> None:
-        """Write the OKF bundle-root index.md enumerating all tracked files."""
+        """Write (or, when OKF is disabled, remove) the OKF bundle-root index.md."""
+        index_path = self.target_dir / "index.md"
+        if not self.options.get("okf_metadata"):
+            # Don't leave a stale index behind if OKF output was turned off.
+            if index_path.exists():
+                try:
+                    index_path.unlink()
+                except OSError:
+                    pass
+            return
         content = build_index(
             self.metadata.get_all_files(),
             bundle_title=self.metadata.drive_folder_display(),
             generated=_now_iso(),
         )
-        (self.target_dir / "index.md").write_text(content, encoding="utf-8")
+        index_path.write_text(content, encoding="utf-8")
 
     def _check_if_file_moved(self, file_id: str, file_name: str, current_path: Path) -> bool:
         file_meta = self.metadata.get_file(file_id)
@@ -215,16 +226,19 @@ class SyncManager:
         file_name = file["name"]
         print(f"  📄 Syncing Doc: {file_name}")
         content = self.drive_client.export_google_doc(file_id)
-        body = content.decode("utf-8", errors="replace")
-        # Replace any prior export's images, then pull embedded base64 out to files.
+        markdown = content.decode("utf-8", errors="replace")
+
+        # Always clear any previously externalized images (so turning the option
+        # off cleans them up); only regenerate them when the option is on.
         clear_doc_images(target_path, file_name)
-        body = externalize_images(body, target_path, file_name)
-        # OKF front matter (dates/source) on top, comments appendix at the bottom.
-        markdown = (
-            format_frontmatter(file, "doc", _now_iso())
-            + body
-            + format_comments(self.drive_client.list_comments(file_id))
-        )
+        if self.options.get("externalize_images"):
+            markdown = externalize_images(markdown, target_path, file_name)
+
+        if self.options.get("okf_metadata"):
+            markdown = format_frontmatter(file, "doc", _now_iso()) + markdown
+        if self.options.get("include_comments"):
+            markdown += format_comments(self.drive_client.list_comments(file_id))
+
         output_file = target_path / f"{file_name}.md"
         output_file.write_text(markdown, encoding="utf-8")
         print(f"     ✓ Saved: {output_file.name}")
