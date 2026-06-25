@@ -9,6 +9,10 @@ import markdown
 
 from gdrive_sync.drive_client import DriveClient
 from gdrive_sync.metadata import Metadata
+from gdrive_sync.okf import RESERVED_FILENAMES
+
+# Directories that hold generated/derived content, never source to push.
+_SKIP_DIRS = {".gdrive-sync", "deleted-remotely"}
 
 
 class UploadError(Exception):
@@ -24,12 +28,17 @@ class Uploader:
         if not folder_id:
             raise UploadError("Drive folder not configured; run init first.")
         self.root_drive_folder_id = folder_id
+        self.drive_id = metadata.drive_id()
 
     def find_untracked_markdown(self) -> List[Path]:
         tracked_paths = self.metadata.tracked_paths()
         candidates = []
         for path in self.root.rglob("*.md"):
-            if ".gdrive-sync" in path.parts:
+            parts = set(path.relative_to(self.root).parts)
+            if parts & _SKIP_DIRS:
+                continue
+            # Reserved OKF files (index.md / log.md) are generated, not source.
+            if path.name in RESERVED_FILENAMES:
                 continue
             rel = str(path.relative_to(self.root))
             if rel not in tracked_paths:
@@ -57,7 +66,7 @@ class Uploader:
         relative = local_parent.relative_to(self.root)
         current_id = self.root_drive_folder_id
         for part in relative.parts:
-            existing = self.drive_client.find_child_folder(current_id, part)
+            existing = self.drive_client.find_child_folder(current_id, part, drive_id=self.drive_id)
             if existing:
                 current_id = existing["id"]
             else:
