@@ -194,7 +194,11 @@ class SyncManager:
 
     def _sync_file(self, file: Dict[str, Any], current_path: Path) -> None:
         file_id = file["id"]
-        file_name = file["name"]
+        # The on-disk name is always the sanitized form; the raw name (file["name"])
+        # is only used for display and the OKF `title`. Keeping these consistent with
+        # _check_if_file_moved / _move_file avoids spurious "moved" reports for docs
+        # whose titles contain characters like : / * ? " < > |.
+        safe_name = sanitize_filename(file["name"])
         mime_type = file["mimeType"]
         modified_time = file["modifiedTime"]
         is_new = self.metadata.get_file(file_id) is None
@@ -202,11 +206,11 @@ class SyncManager:
         try:
             if self.drive_client.is_google_doc(mime_type):
                 self._sync_google_doc(file, current_path)
-                rel_path = str((current_path / f"{file_name}.md").relative_to(self.target_dir))
+                rel_path = str((current_path / f"{safe_name}.md").relative_to(self.target_dir))
                 file_type = "doc"
             elif self.drive_client.is_google_sheet(mime_type):
-                self._sync_google_sheet(file_id, file_name, current_path)
-                rel_path = str((current_path / f"{file_name}.csv").relative_to(self.target_dir))
+                self._sync_google_sheet(file_id, safe_name, current_path)
+                rel_path = str((current_path / f"{safe_name}.csv").relative_to(self.target_dir))
                 file_type = "sheet"
             else:
                 return
@@ -218,13 +222,14 @@ class SyncManager:
             else:
                 self.stats["updated"] += 1
         except Exception as exc:
-            print(f"  ✗ Error syncing {file_name}: {exc}")
+            print(f"  ✗ Error syncing {file['name']}: {exc}")
             self.stats["errors"] += 1
 
     def _sync_google_doc(self, file: Dict[str, Any], target_path: Path) -> None:
         file_id = file["id"]
-        file_name = file["name"]
-        print(f"  📄 Syncing Doc: {file_name}")
+        display_name = file["name"]
+        file_name = sanitize_filename(display_name)  # on-disk stem
+        print(f"  📄 Syncing Doc: {display_name}")
         content = self.drive_client.export_google_doc(file_id)
         markdown = content.decode("utf-8", errors="replace")
 
