@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -20,6 +21,15 @@ SCOPES: Iterable[str] = [
 
 class AuthenticationError(Exception):
     """Raised when authentication fails."""
+
+
+def _run_auth_flow(credentials_path: Path) -> Credentials:
+    """Run the interactive OAuth flow (opens a browser to grant scopes)."""
+    try:
+        flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), SCOPES)
+        return flow.run_local_server(port=0)
+    except Exception as exc:
+        raise AuthenticationError(f"Failed to authenticate with provided credentials: {exc}")
 
 
 def authenticate(global_config: GlobalConfig) -> Credentials:
@@ -43,14 +53,19 @@ def authenticate(global_config: GlobalConfig) -> Credentials:
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
+            except RefreshError:
+                # The stored refresh token is expired or revoked (invalid_grant);
+                # it cannot be salvaged. Drop it and start a fresh login instead
+                # of failing outright.
+                print("Saved credentials have expired or been revoked; starting a new sign-in...")
+                global_config.clear_token()
+                creds = _run_auth_flow(credentials_path)
             except Exception as exc:
+                # Other failures (e.g. no network) are transient -- surface them
+                # rather than forcing an interactive re-auth that cannot succeed.
                 raise AuthenticationError(f"Failed to refresh token: {exc}")
         else:
-            try:
-                flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), SCOPES)
-                creds = flow.run_local_server(port=0)
-            except Exception as exc:
-                raise AuthenticationError(f"Failed to authenticate with provided credentials: {exc}")
+            creds = _run_auth_flow(credentials_path)
 
         try:
             token_path.write_text(creds.to_json())
